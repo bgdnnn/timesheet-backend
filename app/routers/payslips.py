@@ -9,7 +9,7 @@ from ..config import settings
 from ..auth import get_current_user
 from ..db import get_session
 from ..services.payroll import upsert_profile_from_payslip
-from ..utils.tax_year import tax_period_to_date
+from ..utils.tax_year import get_tax_year_start_date
 from ..utils.users import user_slug_from_identity
 from ..utils.dates import week_monday
 from ..schemas import ManualPayslipIn
@@ -54,12 +54,8 @@ async def manual_payslip_entry(
         process_date = date.today()
 
     tax_week = payslip_data_in.tax_period
-    today = date.today()
-    if today.month < 4 or (today.month == 4 and today.day < 6):
-        start_y, end_y = today.year - 1, today.year
-    else:
-        start_y, end_y = today.year, today.year + 1
-    tax_year = f"{str(start_y)[2:]}-{str(end_y)[2:]}"
+    start_y = get_tax_year_start_date(process_date).year
+    tax_year = f"{start_y % 100:02d}-{(start_y + 1) % 100:02d}"
 
     filename = f"manual_{tax_year}_{tax_week}"
 
@@ -84,6 +80,7 @@ async def manual_payslip_entry(
         )
         session.add(pf)
 
+    pf.process_date = process_date
     pf.gross_pay = payslip_data_in.total_gross_pay
     pf.paye_tax = payslip_data_in.paye_tax
     pf.national_insurance = payslip_data_in.national_insurance

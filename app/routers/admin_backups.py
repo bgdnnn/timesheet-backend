@@ -1,8 +1,11 @@
 import os
+import fcntl
 import gzip
 import shutil
 import subprocess
-import urllib.parse
+import tempfile
+import tarfile
+from sqlalchemy.engine import make_url
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any
@@ -129,7 +132,7 @@ async def get_backup_logs(
         raise HTTPException(status_code=500, detail=f"Failed to read backup logs: {str(e)}")
 
 @router.post("/restore/{filename}")
-async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
+def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
     """
     Restore the database (and media files if full archive) from a backup file.
     DANGER: This is destructive.
@@ -140,16 +143,21 @@ async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
     db_url = settings.DATABASE_URL
     try:
         # Example format: postgresql+asyncpg://timesheet:password@localhost:5432/timesheet
-        db_pass = urllib.parse.unquote(db_url.split(":")[2].split("@")[0])
+        db_config = make_url(db_url)
+        db_pass = db_config.password or ""
     except Exception:
         raise HTTPException(status_code=500, detail="Could not parse database credentials from configuration")
 
-    temp_restore_dir = "/tmp/restore_temp_dir"
+    # Serialize restores across worker threads/processes so media swaps cannot race.
+    restore_lock = open(Path(BACKUP_DIR) / ".restore.lock", "a")
     try:
-        if os.path.exists(temp_restore_dir):
-            shutil.rmtree(temp_restore_dir)
-        os.makedirs(temp_restore_dir)
-
+        fcntl.flock(restore_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        restore_lock.close()
+        raise HTTPException(409, "Another restore is already running")
+    temp_restore_dir = tempfile.mkdtemp(prefix="timesheet-restore-")
+    staged_media = None
+    try:
         temp_sql = os.path.join(temp_restore_dir, "db.sql")
 
         is_tar = filename.endswith(".tar.gz")
@@ -157,7 +165,14 @@ async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
 
         if is_tar:
             # 1. Extract tar.gz
-            subprocess.run(["tar", "-xzf", str(backup_path), "-C", temp_restore_dir], check=True)
+            with tarfile.open(backup_path, "r:gz") as archive:
+                # Backups contain regular files/directories only; reject links and traversal.
+                members = archive.getmembers()
+                for member in members:
+                    target = (Path(temp_restore_dir) / member.name).resolve()
+                    if not target.is_relative_to(Path(temp_restore_dir).resolve()) or not (member.isfile() or member.isdir()):
+                        raise HTTPException(400, "Unsafe backup archive member")
+                archive.extractall(temp_restore_dir, members=members, filter="data")
             if not os.path.exists(temp_sql):
                 raise HTTPException(status_code=500, detail="db.sql not found inside backup archive")
         elif is_sql_gz:
@@ -172,26 +187,41 @@ async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
         env = os.environ.copy()
         env["PGPASSWORD"] = db_pass
         
-        # Clear existing schema
-        subprocess.run([
-            "psql", "-h", "localhost", "-U", DB_USER, "-d", DB_NAME, 
-            "-c", "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
-        ], env=env, check=True)
-        
-        # Restore from SQL file
-        with open(temp_sql, "rb") as f:
-            subprocess.run([
-                "psql", "-h", "localhost", "-U", DB_USER, "-d", DB_NAME
-            ], stdin=f, env=env, check=True)
+        # Stage media before changing the database so copy/disk-space failures are harmless.
+        backup_media_dir = Path(temp_restore_dir) / "media"
+        media_root = Path(settings.MEDIA_ROOT)
+        staged_media = None
+        if backup_media_dir.is_dir():
+            staged_media = Path(tempfile.mkdtemp(prefix=".restore-media-", dir=media_root.parent))
+            try:
+                shutil.copytree(backup_media_dir, staged_media, dirs_exist_ok=True)
+            except Exception:
+                shutil.rmtree(staged_media, ignore_errors=True)
+                raise
 
-        # 3. Restore media files if present in archive
+        # Schema removal and import share one transaction. SQL errors abort it,
+        # leaving the existing database intact instead of reporting partial success.
+        subprocess.run([
+            "psql", "-X", "-h", db_config.host or "localhost",
+            "-p", str(db_config.port or 5432),
+            "-U", db_config.username or DB_USER, "-d", db_config.database or DB_NAME,
+            "--single-transaction", "--set=ON_ERROR_STOP=1",
+            "-c", "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+            "-f", temp_sql,
+        ], env=env, check=True, capture_output=True, text=True)
+
+        # Preserve the previous media directory for recovery; never delete it here.
         media_restored = False
-        backup_media_dir = os.path.join(temp_restore_dir, "media")
-        if os.path.exists(backup_media_dir) and os.path.isdir(backup_media_dir):
-            media_root = "/srv/timesheet-backend/media"
-            if os.path.exists(media_root):
-                shutil.rmtree(media_root)
-            shutil.copytree(backup_media_dir, media_root)
+        if staged_media is not None:
+            previous_media = media_root.with_name(f"media-before-restore-{Path(temp_restore_dir).name}")
+            if media_root.exists():
+                media_root.rename(previous_media)
+            try:
+                staged_media.rename(media_root)
+            except Exception:
+                if previous_media.exists():
+                    previous_media.rename(media_root)
+                raise HTTPException(500, "Database restored, but media activation failed. Previous media preserved; administrator recovery required.")
             media_restored = True
 
         # 4. Cleanup temp dir
@@ -203,6 +233,9 @@ async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
             "message": detail_msg,
             "media_restored": media_restored
         }
+    except HTTPException:
+        shutil.rmtree(temp_restore_dir, ignore_errors=True)
+        raise
     except subprocess.CalledProcessError as e:
         if os.path.exists(temp_restore_dir):
             shutil.rmtree(temp_restore_dir, ignore_errors=True)
@@ -211,3 +244,9 @@ async def restore_backup(filename: str, admin: User = Depends(get_admin_user)):
         if os.path.exists(temp_restore_dir):
             shutil.rmtree(temp_restore_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        restore_lock.close()
+        shutil.rmtree(temp_restore_dir, ignore_errors=True)
+        if staged_media is not None and staged_media.exists():
+            shutil.rmtree(staged_media, ignore_errors=True)

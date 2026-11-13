@@ -9,7 +9,8 @@ INLINE_TYPES = {"application/pdf", "image/png", "image/jpeg", "image/webp", "ima
 def make_content_disposition(disposition_type: str, filename: str) -> str:
     # Sanitize ASCII fallback (remove quotes, commas, semicolons, backslashes)
     safe_ascii = re.sub(r'[\",;\\/\x00-\x1f\x7f-\xff]', '_', filename)
-    encoded = quote(filename)
+    safe_ascii = safe_ascii.encode("ascii", errors="replace").decode("ascii")
+    encoded = quote(filename, safe="")
     return f"{disposition_type}; filename=\"{safe_ascii}\"; filename*=utf-8''{encoded}"
 
 

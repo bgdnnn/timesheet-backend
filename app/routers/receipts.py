@@ -1,10 +1,14 @@
+from ..utils.security import encrypt_file_bytes, read_decrypted_file
+from ..utils.files import file_response
+from ..utils.uploads import read_upload
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime
 from pathlib import Path
 import shutil, mimetypes, re
+import uuid
 from decimal import Decimal
 from PIL import Image
 import pytesseract
@@ -85,42 +89,44 @@ async def upload_receipts(
     base_dir.mkdir(parents=True, exist_ok=True)
     created: list[Receipt] = []
 
-    daily_index_res = await session.execute(
-        select(func.count(Receipt.id))
-        .where(Receipt.entry_date == d)
-        .where(Receipt.created_by == user.email)
-    )
-    daily_index = daily_index_res.scalar()
+    saved_paths = []
+    try:
+        for up in files:
+            ctype = up.content_type or mimetypes.guess_type(up.filename or "")[0] or "application/octet-stream"
+            # Raster images only: SVG can carry script and would run on the API origin
+            if ctype not in IMAGE_EXT:
+                raise HTTPException(415, f"Unsupported type: {ctype}")
 
-    for up in files:
-        daily_index += 1
-        ctype = up.content_type or mimetypes.guess_type(up.filename or "")[0] or "application/octet-stream"
-        # Raster images only: SVG can carry script and would run on the API origin
-        if ctype not in IMAGE_EXT:
-            raise HTTPException(415, f"Unsupported type: {ctype}")
+            date_str = d.strftime("%d%m%y")
+            ext = IMAGE_EXT[ctype]
+            new_filename = f"{uuid.uuid4().hex}-{date_str}{ext}"
+            dest = base_dir / new_filename
 
-        date_str = d.strftime("%d%m%y")
-        ext = IMAGE_EXT[ctype]
-        new_filename = f"{daily_index}-{date_str}{ext}"
-        dest = base_dir / new_filename
+            # Exclusive creation protects existing receipts even if a name collides.
+            content = await read_upload(up)
+            with dest.open("xb") as f:
+                saved_paths.append(dest)
+                f.write(encrypt_file_bytes(content, user.email))
 
-        with dest.open("wb") as f:
-            shutil.copyfileobj(up.file, f)
+            rec = Receipt(
+                created_by=user.email,
+                time_entry_id=time_entry_id,
+                entry_date=d,
+                file_path=str(dest),
+                original_filename=new_filename,
+                mime_type=ctype,
+                size_bytes=len(content),
+            )
+            session.add(rec)
+            await session.flush()
+            created.append(rec)
 
-        rec = Receipt(
-            created_by=user.email,
-            time_entry_id=time_entry_id,
-            entry_date=d,
-            file_path=str(dest),
-            original_filename=new_filename,
-            mime_type=ctype,
-            size_bytes=dest.stat().st_size,
-        )
-        session.add(rec)
-        await session.flush()
-        created.append(rec)
-
-    await session.commit()
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        for saved in saved_paths:
+            saved.unlink(missing_ok=True)
+        raise
     for r in created:
         await session.refresh(r)
     return created
@@ -145,11 +151,11 @@ async def get_file(receipt_id: int, session: AsyncSession = Depends(get_session)
     p = Path(rec.file_path)
     if not p.exists():
         raise HTTPException(404, "File missing")
-    return FileResponse(
-        str(p),
-        media_type=rec.mime_type or "application/octet-stream",
-        filename=rec.original_filename or p.name,
-        headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"},
+    return file_response(
+        read_decrypted_file(p, user.email),
+        rec.original_filename or p.name,
+        rec.mime_type,
+        "inline",
     )
 
 @router.delete("/{receipt_id}", status_code=204)

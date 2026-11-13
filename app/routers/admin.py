@@ -1,11 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, or_
 from typing import List
 
 from ..db import get_session
 from ..auth import get_admin_user
-from ..models import User, SystemSetting
+from ..models import User, SystemSetting, Base
+from ..utils.users import user_slug_from_identity
+from ..config import settings
+from pathlib import Path
 from ..schemas import UserOut, AdminUserUpdate
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -74,6 +77,27 @@ async def delete_user(
     if not user_to_delete:
         raise HTTPException(status_code=404, detail="User not found")
     
+    if user_to_delete.id == admin.id:
+        raise HTTPException(409, "You cannot delete your own administrator account")
+
+    # Preserve business records: deleting the identity alone leaves email-keyed data
+    # accessible if that address signs up again, and numeric foreign keys can fail.
+    for table in Base.metadata.sorted_tables:
+        clauses = []
+        if "created_by" in table.c:
+            clauses.append(table.c.created_by == user_to_delete.email)
+        for column in ("user_id", "owner_user_id"):
+            if column in table.c:
+                clauses.append(table.c[column] == user_id)
+        if clauses:
+            found = (await session.execute(select(table).where(or_(*clauses)).limit(1))).first()
+            if found:
+                raise HTTPException(409, "This account owns application data and cannot be deleted. Archive or export its data before arranging account removal.")
+    slug = user_slug_from_identity(user_to_delete)
+    for directory in (Path(settings.MEDIA_ROOT) / slug, Path(settings.MEDIA_ROOT) / "receipts" / slug):
+        if directory.exists() and any(p.is_file() for p in directory.rglob("*")):
+            raise HTTPException(409, "This account has stored documents and cannot be deleted until they are archived.")
+
     await session.delete(user_to_delete)
     await session.commit()
     return {"message": "User deleted successfully"}

@@ -25,7 +25,7 @@ def extract_payslip_text(
     else:
         pdf_bytes = read_decrypted_file(file_source, user_email)
 
-    res = subprocess.run(cmd, input=pdf_bytes, capture_output=True, check=True)
+    res = subprocess.run(cmd, input=pdf_bytes, capture_output=True, check=True, timeout=20)
     return res.stdout.decode("utf-8", errors="replace")
 
 def parse_payslip_text(text: str) -> Dict[str, Any]:

@@ -15,6 +15,7 @@ from .routers import me, earnings, expenses, admin, admin_backups, admin_status
 # If you also have these routers, leave them; otherwise comment them out.
 from .routers import projects, hotels, time_entries
 from .db_utils import create_tables
+from .utils.uploads import UploadLimitMiddleware
 
 def cors_origins_list():
     raw = (settings.CORS_ORIGINS or "").strip()
@@ -28,6 +29,8 @@ app = FastAPI(title="Timesheet API", docs_url=None, redoc_url=None, openapi_url=
 @app.on_event("startup")
 async def on_startup():
     await create_tables()
+
+app.add_middleware(UploadLimitMiddleware)
 
 # Order matters: CORS first (outermost), then Session.
 app.add_middleware(

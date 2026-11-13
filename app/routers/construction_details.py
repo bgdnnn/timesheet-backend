@@ -1,3 +1,4 @@
+from ..utils.uploads import read_upload
 import mimetypes
 import re
 import uuid
@@ -49,8 +50,10 @@ async def upload_construction_detail(
     file_path = user_details_dir / safe_filename
 
     try:
-        content = await file.read()
+        content = await read_upload(file)
         write_encrypted_file(file_path, content, user.email)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Failed to save file: {e}")
 

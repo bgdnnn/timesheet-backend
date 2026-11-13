@@ -15,6 +15,10 @@ from ..utils.users import user_slug_from_identity
 router = APIRouter(prefix="", tags=["me"])
 
 from ..utils.security import encrypt_value
+from ..services.mailbox import verify_mailbox
+from starlette.concurrency import run_in_threadpool
+import asyncio
+import logging
 
 class MeOut(BaseModel):
     email: str
@@ -35,6 +39,7 @@ class MeOut(BaseModel):
     has_auto_upload_app_password: bool = False
     has_pdf_password: bool = False
     session_expires_at: int | None = None
+    auto_upload_warning: str | None = None
 
 class MeUpdate(BaseModel):
     company: str | None = Field(default=None, max_length=255)
@@ -126,40 +131,41 @@ async def update_me(request: Request, payload: MeUpdate, user=Depends(get_curren
     if clean_pdf_password:
         db_user.pdf_password = encrypt_value(clean_pdf_password)
 
-    await session.commit()
-    # refresh
-    db_user = (await session.execute(q)).scalars().first()
+    # A failed verification must leave both profile and mailbox settings unchanged.
+    mailbox_changed = any(key.startswith("auto_upload_") or key == "is_auto_upload_enabled"
+                          for key in payload.model_fields_set)
+    should_download = bool(mailbox_changed and db_user.is_auto_upload_enabled)
+    if should_download:
+        try:
+            await run_in_threadpool(verify_mailbox, db_user)
+        except Exception:
+            await session.rollback()
+            raise HTTPException(400, "Mailbox verification failed. Check the provider, email, app password and folder. No settings were saved.")
 
-    # Verify and trigger download immediately if auto-upload is enabled
-    if db_user.is_auto_upload_enabled and db_user.auto_upload_email and db_user.auto_upload_app_password:
-        import asyncio
+    await session.commit()
+    warning = None
+    if should_download:
         import sys
-        
-        # Run downloader script as subprocess
-        python_bin = sys.executable or "/srv/timesheet-backend/.venv/bin/python3"
-        script_path = "/srv/timesheet-backend/scripts/download_payslips.py"
-        
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                python_bin,
-                script_path,
-                "--email",
-                db_user.email,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                sys.executable, "/srv/timesheet-backend/scripts/download_payslips.py",
+                "--email", db_user.email,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, stderr = await proc.communicate()
+            await asyncio.wait_for(proc.wait(), timeout=120)
             if proc.returncode != 0:
-                err_msg = stderr.decode().strip() or stdout.decode().strip() or "Connection/Login verification failed"
-                if err_msg.startswith("Error: "):
-                    err_msg = err_msg[7:]
-                raise HTTPException(status_code=400, detail=f"Auto-upload setup failed: {err_msg}")
-        except HTTPException:
-            raise
-        except Exception as proc_err:
-            raise HTTPException(status_code=500, detail=f"Failed to run auto-upload verification: {proc_err}")
+                warning = "Settings saved and mailbox verified, but downloading payslips failed. Automatic downloading will retry on its schedule."
+        except Exception:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            logging.getLogger(__name__).exception("Payslip download failed after settings were saved")
+            warning = "Settings saved and mailbox verified, but the payslip download did not finish. Automatic downloading will retry on its schedule."
 
     return MeOut(
+        auto_upload_warning=warning,
         email=db_user.email,
         full_name=db_user.full_name,
         company=db_user.company,
