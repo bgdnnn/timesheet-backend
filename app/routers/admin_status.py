@@ -59,6 +59,17 @@ def get_next_cron_time(target_weekday: int, target_hour: int, target_minute: int
     )
     return target_dt.isoformat()
 
+def get_next_daily_time(hours: List[int], minute: int = 0) -> str:
+    """Next UTC run of a cron that fires every day at the given hours (e.g. 0 11,23 * * *)."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for day in (0, 1):
+        base = now + datetime.timedelta(days=day)
+        for h in sorted(hours):
+            candidate = base.replace(hour=h, minute=minute, second=0, microsecond=0)
+            if candidate > now:
+                return candidate.isoformat()
+    return now.isoformat()
+
 def get_system_metrics() -> Dict[str, Any]:
     mem: Dict[str, int] = {}
     try:
@@ -213,17 +224,17 @@ def get_backups_overview() -> Dict[str, Any]:
     schedules = [
         {
             "id": "db_dump",
-            "name": "Database SQL Dump",
-            "cron": "30 23 * * 6",
-            "description": "Weekly on Saturdays at 23:30 UTC",
-            "next_run": get_next_cron_time(5, 23, 30),
+            "name": "Database Backup (encrypted to Google Drive)",
+            "cron": "0 11,23 * * *",
+            "description": "Twice daily at 11:00 and 23:00 UTC; skipped when nothing changed",
+            "next_run": get_next_daily_time([11, 23]),
             "script": "/srv/timesheet-backend/scripts/backup_db.sh",
         },
         {
             "id": "gdrive_sync",
             "name": "Google Drive Sync (DB + Media)",
             "cron": "45 23 * * 6",
-            "description": "Weekly on Saturdays at 23:45 UTC",
+            "description": "Weekly on Saturdays at 23:45 UTC; skipped when database and media are unchanged",
             "next_run": get_next_cron_time(5, 23, 45),
             "script": "/srv/timesheet-backend/scripts/backup_gdrive.sh",
         },

@@ -89,7 +89,8 @@ async def trigger_backup(
         raise HTTPException(status_code=500, detail=f"Backup script not found: {script_path}")
 
     try:
-        result = subprocess.run([script_path], capture_output=True, text=True, check=True)
+        # Manual backups always run, even when nothing changed since the last upload (scheduled runs skip then)
+        result = subprocess.run([script_path, "--force"], capture_output=True, text=True, check=True)
         return {
             "status": "success",
             "backup_type": backup_type,

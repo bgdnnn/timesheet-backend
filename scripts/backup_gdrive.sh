@@ -11,6 +11,13 @@ DB_URL=$(grep "^DATABASE_URL=" "$ENV_FILE" | cut -d '=' -f2-)
 RAW_PASS=$(echo "$DB_URL" | sed -E 's/.*:\/\/.*:(.*)@.*/\1/')
 DB_PASS=$(python3 -c "import urllib.parse, sys; print(urllib.parse.unquote(sys.argv[1]))" "$RAW_PASS")
 
+# Skip the run when neither the database nor the media files (payslips, trainings, details) changed since the
+# last archive that reached Google Drive. Pass --force to back up anyway.
+FORCE=0
+[ "$1" = "--force" ] && FORCE=1
+STATE_FILE="/srv/backups/timesheet/.full_last_upload.sha256"
+MEDIA_DIR="/srv/timesheet-backend/media"
+
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_FILE="$BACKUP_DIR/${DB_NAME}_${TIMESTAMP}_gdrive.tar.gz"
 # Local retention: the 4 most recent *_gdrive archives are kept (see cleanup below)
@@ -41,6 +48,15 @@ PGPASSWORD="$DB_PASS" pg_dump -h localhost -U "$DB_USER" "$DB_NAME" > "$TEMP_DIR
 DB_DUMP_STATUS=$?
 
 if [ $DB_DUMP_STATUS -eq 0 ]; then
+    # Fingerprint = database content (random \restrict key ignored) + list of media files with size and mtime
+    FULL_FP=$( { grep -v -E '^\\(un)?restrict ' "$TEMP_DIR/db.sql" | sha256sum;
+                 [ -d "$MEDIA_DIR" ] && find "$MEDIA_DIR" -type f -printf '%P\t%s\t%T@\n' | LC_ALL=C sort | sha256sum; } \
+               | sha256sum | cut -d' ' -f1)
+    if [ "$FORCE" -eq 0 ] && [ -f "$STATE_FILE" ] && [ "$(cut -d' ' -f1 "$STATE_FILE")" = "$FULL_FP" ]; then
+        rm -rf "$TEMP_DIR"
+        echo "No changes in database or media since the last uploaded archive ($(cut -d' ' -f2- "$STATE_FILE")). Skipped."
+        exit 0
+    fi
     # Copy media folder if it exists
     if [ -d "/srv/timesheet-backend/media" ]; then
         cp -r "/srv/timesheet-backend/media" "$TEMP_DIR/media"
@@ -102,6 +118,9 @@ if [ $DB_DUMP_STATUS -eq 0 ]; then
         ls -t "$BACKUP_DIR"/*_gdrive.tar.gz | tail -n +5 | xargs -r rm
         echo "Cleanup complete."
         
+        if [ "$UPLOAD_STATUS" -eq 0 ]; then
+            echo "$FULL_FP $(date -u '+%Y-%m-%d %H:%M UTC') $(basename "$BACKUP_FILE")" > "$STATE_FILE"
+        fi
         exit $UPLOAD_STATUS
     else
         echo "Failed to create backup archive!"

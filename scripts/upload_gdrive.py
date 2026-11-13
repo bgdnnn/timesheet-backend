@@ -7,7 +7,7 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 
-def upload_file(file_path, folder_id, credentials_path, keep=0):
+def upload_file(file_path, folder_id, credentials_path, keep=0, name_contains='_gdrive.tar.gz'):
     if not os.path.exists(file_path):
         print(f"File not found: {file_path}")
         return False
@@ -61,19 +61,19 @@ def upload_file(file_path, folder_id, credentials_path, keep=0):
         print(f"Google Drive Upload successful! File ID: {uploaded_file.get('id')}")
 
         if keep and folder_id:
-            prune_old_backups(service, folder_id, keep)
+            prune_old_backups(service, folder_id, keep, name_contains)
         return True
     except Exception as e:
         print(f"Google Drive Upload failed: {e}")
         return False
 
-def prune_old_backups(service, folder_id, keep):
+def prune_old_backups(service, folder_id, keep, name_contains='_gdrive.tar.gz'):
     """Moves all but the newest `keep` backup archives in the folder to the Drive trash (recoverable for 30 days)."""
     try:
         files, page_token = [], None
         while True:
             res = service.files().list(
-                q=f"'{folder_id}' in parents and trashed=false and name contains '_gdrive.tar.gz'",
+                q=f"'{folder_id}' in parents and trashed=false and name contains '{name_contains}'",
                 fields="nextPageToken, files(id, name)",
                 pageToken=page_token,
             ).execute()
@@ -96,13 +96,15 @@ def prune_old_backups(service, folder_id, keep):
 
 if __name__ == '__main__':
     if len(sys.argv) < 4:
-        print("Usage: python upload_gdrive.py <file_path> <folder_id> <credentials_path> [keep_count]")
+        print("Usage: python upload_gdrive.py <file_path> <folder_id> <credentials_path> [keep_count] [name_contains]")
         sys.exit(1)
 
     f_path = sys.argv[1]
     f_id = sys.argv[2]
     creds_path = sys.argv[3]
     keep_count = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+    # Retention only counts files whose name contains this text (weekly archives vs. DB dumps)
+    pattern = sys.argv[5] if len(sys.argv) > 5 else '_gdrive.tar.gz'
 
-    success = upload_file(f_path, f_id, creds_path, keep_count)
+    success = upload_file(f_path, f_id, creds_path, keep_count, pattern)
     sys.exit(0 if success else 1)
