@@ -206,6 +206,9 @@ class ConstructionDetail(Base):
     __tablename__ = "construction_details"
     id = Column(Integer, primary_key=True)
     created_by = Column(String(255), index=True, nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
+    project_name = Column(String(255), nullable=True)
+    folder_path = Column(String(500), nullable=True, index=True)
     name = Column(String(255), nullable=False)
     manufacturer = Column(String(255), index=True, nullable=False)
     details = Column(String(2000), nullable=True)
@@ -215,4 +218,20 @@ class ConstructionDetail(Base):
     size_bytes = Column(Integer, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=datetime.utcnow, nullable=False)
+
+
+class ConstructionDetailShare(Base):
+    __tablename__ = "construction_detail_shares"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_detail_shares_project_user"),
+        UniqueConstraint("detail_id", "user_id", name="uq_detail_shares_detail_user"),
+    )
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    detail_id = Column(Integer, ForeignKey("construction_details.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_email = Column(String(255), nullable=False, index=True)
+    shared_by = Column(String(255), nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
 

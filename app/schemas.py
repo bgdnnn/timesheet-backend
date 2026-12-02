@@ -224,6 +224,9 @@ class HolidayOut(HolidayIn):
 
 class ConstructionDetailOut(BaseModel):
     id: int
+    project_id: Optional[int] = None
+    project_name: Optional[str] = None
+    folder_path: Optional[str] = None
     name: str
     manufacturer: str
     details: Optional[str] = None
@@ -238,4 +241,17 @@ class ConstructionDetailUpdate(BaseModel):
     name: Optional[str] = Text255
     manufacturer: Optional[str] = Text255
     details: Optional[str] = Field(default=None, max_length=2000)
+    project_id: Optional[int] = None
+    folder_path: Optional[str] = Field(default=None, max_length=500)
+
+class ProjectShareUpdate(BaseModel):
+    user_ids: list[int]
+
+class UserShareInfo(BaseModel):
+    user_id: int
+    email: str
+    full_name: Optional[str] = None
+    role: str
+    is_shared: bool
+
 
